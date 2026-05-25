@@ -13,6 +13,7 @@ import {
   PAWN_SPEED,
   STARTING_PAWNS,
   NIGHT_ALPHA,
+  TICKS_PER_GAME_HOUR,
 } from '../config/constants';
 import { TileData, PawnData, Position, ResourceType, PawnState } from '../config/types';
 import { WorldGenerator } from '../world/WorldGenerator';
@@ -20,37 +21,55 @@ import { Pathfinding } from '../utils/Pathfinding';
 import { PawnGenerator } from '../entities/PawnGenerator';
 import { GameClock } from '../managers/GameClock';
 import { eventBus, GameEvents } from '../managers/EventBus';
+import { NeedsSystem } from '../systems/NeedsSystem';
+import { WorkSystem, Task } from '../systems/WorkSystem';
+import { MoodSystem } from '../systems/MoodSystem';
+import { PawnAI, PawnAction } from '../ai/PawnAI';
 
-interface PawnObject {
+export interface PawnObject {
   data: PawnData;
   sprite: Phaser.GameObjects.Image;
   selectionRing: Phaser.GameObjects.Image;
+  statusText: Phaser.GameObjects.Text;
   path: Position[];
   pathIndex: number;
   moveProgress: number;
+  currentAction: PawnAction | null;
+  workTimer: number;
+  eatTimer: number;
+  sleepTimer: number;
 }
 
 export class GameScene extends Phaser.Scene {
   // World
-  private worldMap!: TileData[][];
+  public worldMap!: TileData[][];
   private terrainLayer!: Phaser.GameObjects.Container;
   private resourceLayer!: Phaser.GameObjects.Container;
   private nightOverlay!: Phaser.GameObjects.Rectangle;
+  private resourceSprites: Map<string, Phaser.GameObjects.Image> = new Map();
 
   // Pawns
-  private pawns: PawnObject[] = [];
+  public pawns: PawnObject[] = [];
   private selectedPawn: PawnObject | null = null;
   private pawnLayer!: Phaser.GameObjects.Container;
 
   // Systems
   private pathfinding!: Pathfinding;
-  private gameClock!: GameClock;
+  public gameClock!: GameClock;
+  private needsSystem!: NeedsSystem;
+  public workSystem!: WorkSystem;
+  private moodSystem!: MoodSystem;
+  private pawnAI!: PawnAI;
 
   // Camera controls
   private cursors!: Phaser.Types.Input.Keyboard.CursorKeys;
   private wasd!: Record<string, Phaser.Input.Keyboard.Key>;
   private isDragging: boolean = false;
   private dragStart: { x: number; y: number } = { x: 0, y: 0 };
+
+  // Task generation timer
+  private taskGenTimer: number = 0;
+  private taskGenInterval: number = TICKS_PER_GAME_HOUR; // Every game hour
 
   constructor() {
     super({ key: 'GameScene' });
@@ -66,6 +85,13 @@ export class GameScene extends Phaser.Scene {
 
     // Init game clock
     this.gameClock = new GameClock();
+
+    // Init systems
+    this.needsSystem = new NeedsSystem();
+    this.workSystem = new WorkSystem();
+    this.workSystem.setWorldMap(this.worldMap);
+    this.moodSystem = new MoodSystem();
+    this.pawnAI = new PawnAI(this.needsSystem, this.workSystem, this.moodSystem);
 
     // Render map
     this.renderMap();
@@ -94,10 +120,15 @@ export class GameScene extends Phaser.Scene {
     // Spawn starting pawns
     this.spawnStartingPawns();
 
-    // Make game clock accessible to UI
+    // Generate initial resource tasks
+    const center = { x: Math.floor(MAP_WIDTH / 2), y: Math.floor(MAP_HEIGHT / 2) };
+    this.workSystem.generateResourceTasks(center, 12);
+
+    // Make systems accessible to UI
     this.registry.set('gameClock', this.gameClock);
     this.registry.set('pawns', this.pawns);
     this.registry.set('selectedPawn', null);
+    this.registry.set('workSystem', this.workSystem);
 
     // Listen for speed changes from UI
     eventBus.on(GameEvents.SPEED_CHANGED, (index: number) => {
@@ -115,10 +146,197 @@ export class GameScene extends Phaser.Scene {
     // Update day/night
     this.updateDayNight();
 
-    // Update pawns
+    // Update game systems
     if (ticks > 0) {
-      this.updatePawns(ticks);
+      this.updateSystems(ticks);
     }
+  }
+
+  // ==========================================
+  // SYSTEMS UPDATE
+  // ==========================================
+
+  private updateSystems(ticks: number): void {
+    const currentTick = this.gameClock.getTick();
+
+    // Periodically generate tasks
+    this.taskGenTimer += ticks;
+    if (this.taskGenTimer >= this.taskGenInterval) {
+      this.taskGenTimer = 0;
+      const center = { x: Math.floor(MAP_WIDTH / 2), y: Math.floor(MAP_HEIGHT / 2) };
+      this.workSystem.generateResourceTasks(center, 15);
+      this.workSystem.generateCookingTask(center);
+    }
+
+    // Update each pawn
+    for (const pawn of this.pawns) {
+      // Update needs
+      this.needsSystem.update(pawn.data, ticks);
+
+      // Update mood
+      this.moodSystem.update(pawn.data, currentTick);
+
+      // AI decision making
+      this.updatePawnAI(pawn, ticks, currentTick);
+
+      // Movement
+      this.updatePawnMovement(pawn, ticks);
+
+      // Update status text
+      this.updatePawnStatusText(pawn);
+    }
+  }
+
+  private updatePawnAI(pawn: PawnObject, ticks: number, currentTick: number): void {
+    // If pawn is currently moving to a destination, don't re-decide
+    if (pawn.data.state === PawnState.Moving && pawn.path.length > 0) return;
+
+    // If pawn is working on a task
+    if (pawn.data.state === PawnState.Working && pawn.currentAction?.task) {
+      pawn.workTimer += ticks;
+      if (pawn.workTimer >= 10) { // Apply work every 10 ticks
+        const completed = this.workSystem.doWork(pawn.currentAction.task, pawn.data, pawn.workTimer);
+        pawn.workTimer = 0;
+        if (completed) {
+          this.onTaskCompleted(pawn, pawn.currentAction.task);
+          pawn.data.state = PawnState.Idle;
+          pawn.currentAction = null;
+          this.pawnAI.resetDecision(pawn.data.id);
+        }
+      }
+      return;
+    }
+
+    // If eating
+    if (pawn.data.state === PawnState.Eating) {
+      pawn.eatTimer += ticks;
+      if (pawn.eatTimer >= TICKS_PER_GAME_HOUR * 0.5) { // Eating takes 30 game-minutes
+        pawn.eatTimer = 0;
+        pawn.data.state = PawnState.Idle;
+        this.moodSystem.addThought(pawn.data, 'ate_meal', 'Ate meal', 5, TICKS_PER_GAME_HOUR * 12, currentTick);
+        this.pawnAI.resetDecision(pawn.data.id);
+      }
+      return;
+    }
+
+    // If sleeping
+    if (pawn.data.state === PawnState.Sleeping) {
+      pawn.sleepTimer += ticks;
+      if (pawn.data.needs.rest >= 95 || pawn.sleepTimer >= TICKS_PER_GAME_HOUR * 8) {
+        pawn.sleepTimer = 0;
+        pawn.data.state = PawnState.Idle;
+        pawn.data.needs.rest = Math.min(100, pawn.data.needs.rest);
+        this.moodSystem.addThought(pawn.data, 'slept_ground', 'Slept on the ground', -4, TICKS_PER_GAME_HOUR * 12, currentTick);
+        this.pawnAI.resetDecision(pawn.data.id);
+      }
+      return;
+    }
+
+    // If in mental break, wander randomly
+    if (pawn.data.state === PawnState.MentalBreak) {
+      if (pawn.path.length === 0 && Math.random() < 0.02) {
+        const target = this.getRandomWalkablePos(pawn.data.position, 5);
+        if (target) this.commandPawnMove(pawn, target);
+      }
+      return;
+    }
+
+    // Recreation
+    if (pawn.data.state === PawnState.Recreation) {
+      pawn.workTimer += ticks;
+      if (pawn.data.needs.recreation >= 70 || pawn.workTimer >= TICKS_PER_GAME_HOUR * 2) {
+        pawn.workTimer = 0;
+        pawn.data.state = PawnState.Idle;
+        this.pawnAI.resetDecision(pawn.data.id);
+      }
+      return;
+    }
+
+    // Idle - get new action from AI
+    if (pawn.data.state === PawnState.Idle) {
+      const action = this.pawnAI.decide(pawn.data, currentTick);
+      this.executeAction(pawn, action, currentTick);
+    }
+  }
+
+  private executeAction(pawn: PawnObject, action: PawnAction, currentTick: number): void {
+    pawn.currentAction = action;
+
+    switch (action.type) {
+      case 'work':
+        if (action.task && action.target) {
+          // Move to task position first
+          const adjacent = this.getAdjacentWalkable(action.target);
+          if (adjacent) {
+            pawn.data.state = PawnState.Moving;
+            this.commandPawnMove(pawn, adjacent);
+            // When arrived, start working
+            const onArrival = () => {
+              pawn.data.state = PawnState.Working;
+              pawn.workTimer = 0;
+            };
+            // Check arrival in movement update
+            pawn.data.state = PawnState.Moving;
+            this.commandPawnMoveWithCallback(pawn, adjacent, onArrival);
+          } else {
+            // Can't reach, unassign
+            this.workSystem.unassignPawnTasks(pawn.data.id);
+            pawn.currentAction = null;
+          }
+        }
+        break;
+
+      case 'eat':
+        pawn.data.state = PawnState.Eating;
+        pawn.eatTimer = 0;
+        break;
+
+      case 'sleep':
+        pawn.data.state = PawnState.Sleeping;
+        pawn.sleepTimer = 0;
+        break;
+
+      case 'recreate':
+        pawn.data.state = PawnState.Recreation;
+        pawn.workTimer = 0;
+        if (action.target) {
+          this.commandPawnMove(pawn, action.target);
+        }
+        break;
+
+      case 'wander':
+        if (action.target) {
+          const target = this.getRandomWalkablePos(pawn.data.position, 4);
+          if (target) {
+            this.commandPawnMove(pawn, target);
+          }
+        }
+        break;
+
+      case 'mental_break':
+        pawn.data.state = PawnState.MentalBreak;
+        break;
+
+      case 'idle':
+      default:
+        break;
+    }
+  }
+
+  private onTaskCompleted(pawn: PawnObject, task: Task): void {
+    // Remove resource sprite from map
+    const key = `${task.position.x},${task.position.y}`;
+    const sprite = this.resourceSprites.get(key);
+    if (sprite) {
+      sprite.destroy();
+      this.resourceSprites.delete(key);
+    }
+
+    // Update pathfinding map
+    this.pathfinding.updateMap(this.worldMap);
+
+    // Emit resource change event
+    eventBus.emit(GameEvents.RESOURCE_CHANGED, this.workSystem.getResources());
   }
 
   // ==========================================
@@ -146,6 +364,7 @@ export class GameScene extends Phaser.Scene {
           const resourceSprite = this.add.image(px, py, `resource_${tile.resource}`);
           resourceSprite.setOrigin(0, 0);
           this.resourceLayer.add(resourceSprite);
+          this.resourceSprites.set(`${x},${y}`, resourceSprite);
         }
       }
     }
@@ -159,12 +378,10 @@ export class GameScene extends Phaser.Scene {
     const cam = this.cameras.main;
     cam.setBounds(0, 0, MAP_PIXEL_WIDTH, MAP_PIXEL_HEIGHT);
     cam.setZoom(1.5);
-    // Center on map center (starting area)
     cam.centerOn(MAP_PIXEL_WIDTH / 2, MAP_PIXEL_HEIGHT / 2);
   }
 
   private setupInput(): void {
-    // Keyboard
     this.cursors = this.input.keyboard!.createCursorKeys();
     this.wasd = {
       w: this.input.keyboard!.addKey('W'),
@@ -204,7 +421,7 @@ export class GameScene extends Phaser.Scene {
 
     // Mouse drag for camera panning
     this.input.on('pointerdown', (pointer: Phaser.Input.Pointer) => {
-      if (pointer.middleButtonDown() || (pointer.rightButtonDown())) {
+      if (pointer.middleButtonDown() || pointer.rightButtonDown()) {
         this.isDragging = true;
         this.dragStart = { x: pointer.x, y: pointer.y };
       }
@@ -224,19 +441,6 @@ export class GameScene extends Phaser.Scene {
         this.isDragging = false;
       } else if (pointer.leftButtonReleased()) {
         this.handleClick(pointer);
-      }
-    });
-
-    // Right-click context (move pawn)
-    this.input.on('pointerdown', (pointer: Phaser.Input.Pointer) => {
-      if (pointer.rightButtonDown() && this.selectedPawn) {
-        const worldPoint = this.cameras.main.getWorldPoint(pointer.x, pointer.y);
-        const tileX = Math.floor(worldPoint.x / TILE_SIZE);
-        const tileY = Math.floor(worldPoint.y / TILE_SIZE);
-
-        if (tileX >= 0 && tileX < MAP_WIDTH && tileY >= 0 && tileY < MAP_HEIGHT) {
-          this.commandPawnMove(this.selectedPawn, { x: tileX, y: tileY });
-        }
       }
     });
   }
@@ -271,13 +475,12 @@ export class GameScene extends Phaser.Scene {
     const pawnGen = new PawnGenerator();
 
     for (let i = 0; i < STARTING_PAWNS; i++) {
-      const offsetX = (i - 1) * 2; // Space them out
+      const offsetX = (i - 1) * 2;
       const px = centerX + offsetX;
       const py = centerY;
 
       const pawnData = pawnGen.generate(px, py);
 
-      // Create sprite
       const sprite = this.add.image(
         px * TILE_SIZE + TILE_SIZE / 2,
         py * TILE_SIZE + TILE_SIZE / 2,
@@ -286,30 +489,40 @@ export class GameScene extends Phaser.Scene {
       sprite.setDisplaySize(PAWN_SIZE, PAWN_SIZE);
       sprite.setInteractive({ useHandCursor: true });
 
-      // Selection ring (hidden by default)
-      const selectionRing = this.add.image(
-        sprite.x,
-        sprite.y,
-        'pawn_selection'
-      );
+      const selectionRing = this.add.image(sprite.x, sprite.y, 'pawn_selection');
       selectionRing.setDisplaySize(PAWN_SIZE + 4, PAWN_SIZE + 4);
       selectionRing.setVisible(false);
 
+      const statusText = this.add.text(sprite.x, sprite.y - 16, '', {
+        fontSize: '9px',
+        color: '#ffffff',
+        fontFamily: 'monospace',
+        backgroundColor: '#000000aa',
+        padding: { x: 2, y: 1 },
+      });
+      statusText.setOrigin(0.5, 1);
+      statusText.setDepth(60);
+
       this.pawnLayer.add(selectionRing);
       this.pawnLayer.add(sprite);
+      this.pawnLayer.add(statusText);
 
       const pawnObj: PawnObject = {
         data: pawnData,
         sprite,
         selectionRing,
+        statusText,
         path: [],
         pathIndex: 0,
         moveProgress: 0,
+        currentAction: null,
+        workTimer: 0,
+        eatTimer: 0,
+        sleepTimer: 0,
       };
 
       this.pawns.push(pawnObj);
 
-      // Click to select
       sprite.on('pointerdown', (pointer: Phaser.Input.Pointer) => {
         if (pointer.leftButtonDown()) {
           this.selectPawn(pawnObj);
@@ -320,12 +533,41 @@ export class GameScene extends Phaser.Scene {
     this.registry.set('pawns', this.pawns);
   }
 
+  private updatePawnStatusText(pawn: PawnObject): void {
+    let status = '';
+    switch (pawn.data.state) {
+      case PawnState.Working:
+        status = 'Working';
+        break;
+      case PawnState.Sleeping:
+        status = 'Zzz...';
+        break;
+      case PawnState.Eating:
+        status = 'Eating';
+        break;
+      case PawnState.Recreation:
+        status = 'Relaxing';
+        break;
+      case PawnState.MentalBreak:
+        status = '!! BREAK !!';
+        break;
+      case PawnState.Downed:
+        status = 'DOWNED';
+        break;
+      case PawnState.Moving:
+        status = '';
+        break;
+      default:
+        status = '';
+    }
+    pawn.statusText.setText(status);
+    pawn.statusText.setPosition(pawn.sprite.x, pawn.sprite.y - 16);
+  }
+
   private selectPawn(pawn: PawnObject): void {
-    // Deselect previous
     if (this.selectedPawn) {
       this.selectedPawn.selectionRing.setVisible(false);
     }
-
     this.selectedPawn = pawn;
     pawn.selectionRing.setVisible(true);
     this.registry.set('selectedPawn', pawn);
@@ -346,15 +588,10 @@ export class GameScene extends Phaser.Scene {
     const tileX = Math.floor(worldPoint.x / TILE_SIZE);
     const tileY = Math.floor(worldPoint.y / TILE_SIZE);
 
-    // Check if clicking on a pawn - handled by sprite events
-    // If not, deselect
     const clickedPawn = this.pawns.find(p => {
       const pawnTileX = Math.floor((p.sprite.x - TILE_SIZE / 2) / TILE_SIZE);
       const pawnTileY = Math.floor((p.sprite.y - TILE_SIZE / 2) / TILE_SIZE);
-      return (
-        Math.abs(pawnTileX - tileX) <= 0 &&
-        Math.abs(pawnTileY - tileY) <= 0
-      );
+      return Math.abs(pawnTileX - tileX) <= 0 && Math.abs(pawnTileY - tileY) <= 0;
     });
 
     if (!clickedPawn) {
@@ -365,26 +602,40 @@ export class GameScene extends Phaser.Scene {
   private commandPawnMove(pawn: PawnObject, target: Position): void {
     const start = pawn.data.position;
     const path = this.pathfinding.findPath(start, target);
-
     if (path && path.length > 0) {
       pawn.path = path;
       pawn.pathIndex = 0;
       pawn.moveProgress = 0;
-      pawn.data.state = PawnState.Moving;
+      if (pawn.data.state === PawnState.Idle) {
+        pawn.data.state = PawnState.Moving;
+      }
     }
   }
 
-  private updatePawns(ticks: number): void {
-    for (const pawn of this.pawns) {
-      this.updatePawnMovement(pawn, ticks);
-      this.updatePawnIdleBehavior(pawn, ticks);
+  private commandPawnMoveWithCallback(pawn: PawnObject, target: Position, callback: () => void): void {
+    const start = pawn.data.position;
+    const path = this.pathfinding.findPath(start, target);
+    if (path && path.length > 0) {
+      pawn.path = path;
+      pawn.pathIndex = 0;
+      pawn.moveProgress = 0;
+      // Store callback to execute on arrival
+      (pawn as any)._arrivalCallback = callback;
+    } else {
+      // Can't path, execute callback immediately (work at current pos)
+      callback();
     }
   }
 
   private updatePawnMovement(pawn: PawnObject, ticks: number): void {
-    if (pawn.data.state !== PawnState.Moving || pawn.path.length === 0) return;
+    if (pawn.path.length === 0) return;
 
-    const speed = PAWN_SPEED * ticks / 60; // tiles to move this frame
+    // Speed modified by jogger/slowpoke traits
+    let speedMod = 1.0;
+    if (pawn.data.traits.some(t => t.id === 'jogger')) speedMod = 1.4;
+    if (pawn.data.traits.some(t => t.id === 'slowpoke')) speedMod = 0.7;
+
+    const speed = PAWN_SPEED * speedMod * ticks / 60;
     pawn.moveProgress += speed;
 
     while (pawn.moveProgress >= 1 && pawn.pathIndex < pawn.path.length) {
@@ -393,9 +644,7 @@ export class GameScene extends Phaser.Scene {
       pawn.pathIndex++;
     }
 
-    // Update sprite position
     if (pawn.pathIndex < pawn.path.length) {
-      // Interpolate between current and next tile
       const current = pawn.pathIndex > 0 ? pawn.path[pawn.pathIndex - 1] : pawn.data.position;
       const next = pawn.path[pawn.pathIndex];
       const t = pawn.moveProgress;
@@ -414,7 +663,7 @@ export class GameScene extends Phaser.Scene {
       pawn.sprite.setPosition(px, py);
       pawn.selectionRing.setPosition(px, py);
     } else {
-      // Arrived at destination
+      // Arrived
       const finalPos = pawn.path[pawn.path.length - 1];
       pawn.sprite.setPosition(
         finalPos.x * TILE_SIZE + TILE_SIZE / 2,
@@ -425,26 +674,52 @@ export class GameScene extends Phaser.Scene {
       pawn.path = [];
       pawn.pathIndex = 0;
       pawn.moveProgress = 0;
-      pawn.data.state = PawnState.Idle;
+
+      // Execute arrival callback if exists
+      const callback = (pawn as any)._arrivalCallback;
+      if (callback) {
+        delete (pawn as any)._arrivalCallback;
+        callback();
+      } else if (pawn.data.state === PawnState.Moving) {
+        pawn.data.state = PawnState.Idle;
+      }
+
       eventBus.emit(GameEvents.PAWN_ARRIVED, pawn.data);
     }
   }
 
-  private updatePawnIdleBehavior(pawn: PawnObject, _ticks: number): void {
-    // When idle, pawns randomly wander nearby (simple for now)
-    if (pawn.data.state !== PawnState.Idle) return;
+  // ==========================================
+  // HELPERS
+  // ==========================================
 
-    // 0.5% chance per tick to wander
-    if (Math.random() > 0.005) return;
-
-    const { x, y } = pawn.data.position;
-    const wanderX = x + Math.floor(Math.random() * 5) - 2;
-    const wanderY = y + Math.floor(Math.random() * 5) - 2;
-
-    if (wanderX >= 0 && wanderX < MAP_WIDTH && wanderY >= 0 && wanderY < MAP_HEIGHT) {
-      if (this.worldMap[wanderY][wanderX].walkable) {
-        this.commandPawnMove(pawn, { x: wanderX, y: wanderY });
+  private getAdjacentWalkable(pos: Position): Position | null {
+    const dirs = [
+      { x: 0, y: -1 }, { x: 1, y: 0 }, { x: 0, y: 1 }, { x: -1, y: 0 },
+    ];
+    for (const d of dirs) {
+      const nx = pos.x + d.x;
+      const ny = pos.y + d.y;
+      if (nx >= 0 && nx < MAP_WIDTH && ny >= 0 && ny < MAP_HEIGHT) {
+        if (this.worldMap[ny][nx].walkable) {
+          return { x: nx, y: ny };
+        }
       }
     }
+    return pos; // Fallback to same position
+  }
+
+  private getRandomWalkablePos(center: Position, radius: number): Position | null {
+    for (let i = 0; i < 10; i++) {
+      const dx = Math.floor(Math.random() * radius * 2 + 1) - radius;
+      const dy = Math.floor(Math.random() * radius * 2 + 1) - radius;
+      const nx = center.x + dx;
+      const ny = center.y + dy;
+      if (nx >= 0 && nx < MAP_WIDTH && ny >= 0 && ny < MAP_HEIGHT) {
+        if (this.worldMap[ny][nx].walkable) {
+          return { x: nx, y: ny };
+        }
+      }
+    }
+    return null;
   }
 }
