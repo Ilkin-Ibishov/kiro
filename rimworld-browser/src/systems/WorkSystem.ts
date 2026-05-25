@@ -186,6 +186,52 @@ export class WorkSystem {
     this.resources[type] += amount;
   }
 
+  /**
+   * Spend resources (returns true if sufficient)
+   */
+  spendResources(cost: { wood?: number; steel?: number; stone?: number }): boolean {
+    if ((cost.wood || 0) > this.resources.wood) return false;
+    if ((cost.steel || 0) > this.resources.steel) return false;
+    if ((cost.stone || 0) > this.resources.stone) return false;
+
+    this.resources.wood -= cost.wood || 0;
+    this.resources.steel -= cost.steel || 0;
+    this.resources.stone -= cost.stone || 0;
+    return true;
+  }
+
+  /**
+   * Check if we can afford a cost
+   */
+  canAfford(cost: { wood?: number; steel?: number; stone?: number }): boolean {
+    if ((cost.wood || 0) > this.resources.wood) return false;
+    if ((cost.steel || 0) > this.resources.steel) return false;
+    if ((cost.stone || 0) > this.resources.stone) return false;
+    return true;
+  }
+
+  /**
+   * Add a construction task directly (from BuildingSystem)
+   */
+  addConstructionTask(task: Task): void {
+    this.tasks.push(task);
+  }
+
+  /**
+   * Calculate total colony wealth (used by storyteller)
+   */
+  getColonyWealth(): number {
+    return (
+      this.resources.wood * 1 +
+      this.resources.steel * 2 +
+      this.resources.stone * 1 +
+      this.resources.rawFood * 1 +
+      this.resources.meals * 3 +
+      this.resources.gold * 10 +
+      this.resources.silver * 1
+    );
+  }
+
   private addTask(type: WorkType, position: Position, workRequired: number, resourceYield?: { type: string; amount: number }): void {
     this.tasks.push({
       id: `task_${this.nextTaskId++}`,

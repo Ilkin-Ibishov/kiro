@@ -4,6 +4,7 @@ import { eventBus, GameEvents } from '../managers/EventBus';
 import { PawnData, Passion, PawnState } from '../config/types';
 import { UI_COLORS } from '../config/constants';
 import { ColonyResources } from '../systems/WorkSystem';
+import { BUILDING_LIST, BuildingDef } from '../config/buildings.data';
 
 /**
  * UI Scene - renders HUD overlay on top of GameScene
@@ -60,12 +61,15 @@ export class UIScene extends Phaser.Scene {
 
     // Controls help
     this.controlsText = this.add.text(10, this.cameras.main.height - 65,
-      'WASD/Arrows: Pan | Scroll: Zoom | Click: Select | Space: Pause | 1/2/3: Speed', {
+      'WASD: Pan | Scroll: Zoom | Click: Select | Space: Pause | 1/2/3: Speed | B: Build Menu | ESC: Cancel', {
         fontSize: '10px',
         color: UI_COLORS.text_secondary,
         fontFamily: 'monospace',
       });
     this.controlsText.setAlpha(0.6);
+
+    // Build menu
+    this.createBuildMenu();
 
     // Pawn info panel
     this.createPawnPanel();
@@ -267,6 +271,79 @@ export class UIScene extends Phaser.Scene {
       [PawnState.Downed]: 'DOWNED',
     };
     return labels[state] || state;
+  }
+
+  private buildMenuPanel!: Phaser.GameObjects.Container;
+  private buildMenuVisible: boolean = false;
+
+  private createBuildMenu(): void {
+    const w = this.cameras.main.width;
+    const h = this.cameras.main.height;
+    const panelHeight = 100;
+    const panelY = h - panelHeight - 20;
+
+    this.buildMenuPanel = this.add.container(10, panelY);
+    this.buildMenuPanel.setVisible(false);
+
+    // Background
+    const bg = this.add.rectangle(w / 2 - 10, panelHeight / 2, w - 20, panelHeight, UI_COLORS.panel_bg, 0.92);
+    bg.setStrokeStyle(1, UI_COLORS.panel_border);
+    this.buildMenuPanel.add(bg);
+
+    // Title
+    const title = this.add.text(10, 5, 'BUILD MENU (click to place, ESC to cancel)', {
+      fontSize: '11px', color: '#ffffff', fontFamily: 'monospace',
+    });
+    this.buildMenuPanel.add(title);
+
+    // Building buttons
+    let bx = 10;
+    for (const def of BUILDING_LIST) {
+      const btn = this.add.container(bx, 30);
+      const btnBg = this.add.rectangle(30, 25, 60, 50, 0x2a2a4e);
+      btnBg.setStrokeStyle(1, 0x5a5a8e);
+      btnBg.setInteractive({ useHandCursor: true });
+
+      const label = this.add.text(30, 10, def.label.slice(0, 6), {
+        fontSize: '9px', color: '#ffffff', fontFamily: 'monospace',
+      });
+      label.setOrigin(0.5, 0);
+
+      const cost = this.add.text(30, 38, this.getCostStr(def), {
+        fontSize: '8px', color: '#aaaaaa', fontFamily: 'monospace',
+      });
+      cost.setOrigin(0.5, 0);
+
+      btn.add([btnBg, label, cost]);
+      this.buildMenuPanel.add(btn);
+
+      btnBg.on('pointerdown', () => {
+        eventBus.emit(GameEvents.BUILD_SELECTED, def.id);
+      });
+
+      bx += 68;
+    }
+
+    // Toggle build menu with B key
+    this.input.keyboard!.on('keydown-B', () => {
+      this.buildMenuVisible = !this.buildMenuVisible;
+      this.buildMenuPanel.setVisible(this.buildMenuVisible);
+    });
+
+    // Cancel build mode with ESC
+    this.input.keyboard!.on('keydown-ESC', () => {
+      this.buildMenuVisible = false;
+      this.buildMenuPanel.setVisible(false);
+      eventBus.emit(GameEvents.BUILD_SELECTED, null);
+    });
+  }
+
+  private getCostStr(def: BuildingDef): string {
+    const parts: string[] = [];
+    if (def.cost.wood) parts.push(`W${def.cost.wood}`);
+    if (def.cost.steel) parts.push(`S${def.cost.steel}`);
+    if (def.cost.stone) parts.push(`St${def.cost.stone}`);
+    return parts.join(' ');
   }
 
   private repositionUI(width: number, height: number): void {

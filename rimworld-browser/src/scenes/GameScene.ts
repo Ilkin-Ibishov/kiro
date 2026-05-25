@@ -15,7 +15,7 @@ import {
   NIGHT_ALPHA,
   TICKS_PER_GAME_HOUR,
 } from '../config/constants';
-import { TileData, PawnData, Position, ResourceType, PawnState } from '../config/types';
+import { TileData, PawnData, Position, ResourceType, PawnState, WorkType } from '../config/types';
 import { WorldGenerator } from '../world/WorldGenerator';
 import { Pathfinding } from '../utils/Pathfinding';
 import { PawnGenerator } from '../entities/PawnGenerator';
@@ -24,6 +24,9 @@ import { eventBus, GameEvents } from '../managers/EventBus';
 import { NeedsSystem } from '../systems/NeedsSystem';
 import { WorkSystem, Task } from '../systems/WorkSystem';
 import { MoodSystem } from '../systems/MoodSystem';
+import { BuildingSystem, PlacedBuilding } from '../systems/BuildingSystem';
+import { RoomSystem } from '../systems/RoomSystem';
+import { BUILDING_DEFS, BUILDING_LIST } from '../config/buildings.data';
 import { PawnAI, PawnAction } from '../ai/PawnAI';
 
 export interface PawnObject {
@@ -59,7 +62,15 @@ export class GameScene extends Phaser.Scene {
   private needsSystem!: NeedsSystem;
   public workSystem!: WorkSystem;
   private moodSystem!: MoodSystem;
+  public buildingSystem!: BuildingSystem;
+  public roomSystem!: RoomSystem;
   private pawnAI!: PawnAI;
+
+  // Building mode
+  private buildMode: boolean = false;
+  private selectedBuildingDef: string | null = null;
+  private ghostSprite: Phaser.GameObjects.Rectangle | null = null;
+  private buildingSprites: Map<string, Phaser.GameObjects.Rectangle> = new Map();
 
   // Camera controls
   private cursors!: Phaser.Types.Input.Keyboard.CursorKeys;
@@ -91,6 +102,11 @@ export class GameScene extends Phaser.Scene {
     this.workSystem = new WorkSystem();
     this.workSystem.setWorldMap(this.worldMap);
     this.moodSystem = new MoodSystem();
+    this.buildingSystem = new BuildingSystem();
+    this.buildingSystem.setWorldMap(this.worldMap);
+    this.roomSystem = new RoomSystem();
+    this.roomSystem.setWorldMap(this.worldMap);
+    this.roomSystem.setBuildingSystem(this.buildingSystem);
     this.pawnAI = new PawnAI(this.needsSystem, this.workSystem, this.moodSystem);
 
     // Render map
@@ -129,10 +145,18 @@ export class GameScene extends Phaser.Scene {
     this.registry.set('pawns', this.pawns);
     this.registry.set('selectedPawn', null);
     this.registry.set('workSystem', this.workSystem);
+    this.registry.set('buildingSystem', this.buildingSystem);
+    this.registry.set('roomSystem', this.roomSystem);
+    this.registry.set('gameScene', this);
 
     // Listen for speed changes from UI
     eventBus.on(GameEvents.SPEED_CHANGED, (index: number) => {
       this.gameClock.setSpeed(index);
+    });
+
+    // Listen for build commands
+    eventBus.on(GameEvents.BUILD_SELECTED, (defId: string | null) => {
+      this.setBuildMode(defId);
     });
   }
 
@@ -324,6 +348,13 @@ export class GameScene extends Phaser.Scene {
   }
 
   private onTaskCompleted(pawn: PawnObject, task: Task): void {
+    // Check if it's a construction task
+    if (task.type === WorkType.Construct && task.id.startsWith('build_')) {
+      const buildingId = task.id.replace('build_', '');
+      this.buildingSystem.completeBuilding(buildingId);
+      this.completeBuildingVisual(buildingId);
+    }
+
     // Remove resource sprite from map
     const key = `${task.position.x},${task.position.y}`;
     const sprite = this.resourceSprites.get(key);
@@ -588,6 +619,12 @@ export class GameScene extends Phaser.Scene {
     const tileX = Math.floor(worldPoint.x / TILE_SIZE);
     const tileY = Math.floor(worldPoint.y / TILE_SIZE);
 
+    // Building mode: place building
+    if (this.buildMode && this.selectedBuildingDef) {
+      this.placeBuildingAt(this.selectedBuildingDef, tileX, tileY);
+      return;
+    }
+
     const clickedPawn = this.pawns.find(p => {
       const pawnTileX = Math.floor((p.sprite.x - TILE_SIZE / 2) / TILE_SIZE);
       const pawnTileY = Math.floor((p.sprite.y - TILE_SIZE / 2) / TILE_SIZE);
@@ -721,5 +758,78 @@ export class GameScene extends Phaser.Scene {
       }
     }
     return null;
+  }
+
+  // ==========================================
+  // BUILDING SYSTEM
+  // ==========================================
+
+  private setBuildMode(defId: string | null): void {
+    this.buildMode = defId !== null;
+    this.selectedBuildingDef = defId;
+
+    if (this.ghostSprite) {
+      this.ghostSprite.destroy();
+      this.ghostSprite = null;
+    }
+
+    if (defId) {
+      const def = BUILDING_DEFS[defId];
+      if (def) {
+        this.ghostSprite = this.add.rectangle(
+          0, 0,
+          def.size.w * TILE_SIZE, def.size.h * TILE_SIZE,
+          def.color, 0.5
+        );
+        this.ghostSprite.setStrokeStyle(2, 0x00ff00, 0.8);
+        this.ghostSprite.setDepth(200);
+        this.ghostSprite.setVisible(false);
+      }
+    }
+  }
+
+  public placeBuildingAt(defId: string, tileX: number, tileY: number): boolean {
+    const def = BUILDING_DEFS[defId];
+    if (!def) return false;
+
+    // Check resources
+    if (!this.workSystem.canAfford(def.cost)) return false;
+
+    // Attempt placement
+    const result = this.buildingSystem.placeBlueprint(defId, { x: tileX, y: tileY });
+    if (!result) return false;
+
+    // Spend resources
+    this.workSystem.spendResources(def.cost);
+
+    // Add construction task to work system
+    this.workSystem.addConstructionTask(result.task);
+
+    // Create visual for the blueprint
+    const px = tileX * TILE_SIZE + (def.size.w * TILE_SIZE) / 2;
+    const py = tileY * TILE_SIZE + (def.size.h * TILE_SIZE) / 2;
+    const buildingRect = this.add.rectangle(
+      px, py,
+      def.size.w * TILE_SIZE - 2, def.size.h * TILE_SIZE - 2,
+      def.color, 0.4
+    );
+    buildingRect.setStrokeStyle(1, 0xffffff, 0.5);
+    buildingRect.setDepth(15);
+    this.buildingSprites.set(result.building.id, buildingRect);
+
+    // Update pathfinding
+    this.pathfinding.updateMap(this.worldMap);
+
+    return true;
+  }
+
+  public completeBuildingVisual(buildingId: string): void {
+    const sprite = this.buildingSprites.get(buildingId);
+    if (sprite) {
+      sprite.setAlpha(1);
+      sprite.setStrokeStyle(1, 0xaaaaaa, 0.8);
+    }
+    // Recalculate rooms whenever a building is completed
+    this.roomSystem.recalculateRooms();
   }
 }
