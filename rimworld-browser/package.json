@@ -1,0 +1,19 @@
+{
+  "name": "rimworld-browser",
+  "version": "0.1.0",
+  "description": "RimWorld-like colony management browser game",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc && vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "phaser": "^3.87.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.17",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5"
+  }
+}
